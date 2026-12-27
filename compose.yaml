@@ -1,0 +1,19 @@
+services:
+  bridge:
+    build: .
+    init: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8088:8088"
+      - "127.0.0.1:18086:18086"
+      - "127.0.0.1:18088:18088"
+    volumes:
+      - bridge-data:/data
+    environment:
+      MB_CLIENTS: "${MB_CLIENTS:-}"
+      MB_AUDIT: "${MB_AUDIT:-0}"
+      MB_MIRROR_USER: "${MB_MIRROR_USER:-}"
+      MB_FOLLOW: "${MB_FOLLOW:-0}"
+      MB_PUBLIC_CLIPS: "${MB_PUBLIC_CLIPS:-0}"
+volumes:
+  bridge-data:

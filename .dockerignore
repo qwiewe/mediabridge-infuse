@@ -1,0 +1,8 @@
+**
+!Dockerfile
+!overlay/
+!overlay/**
+!tests/
+!tests/**
+!LICENSE
+!README.md
