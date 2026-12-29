@@ -1,4 +1,4 @@
-// Adapted for Infuse, 2026-12-27. SPDX-License-Identifier: AGPL-3.0-only
+// Adapted for Infuse, 2026-12-29. SPDX-License-Identifier: AGPL-3.0-only
 'use strict'
 const movies=require('./movie-index'),series=require('./series-index')
 const bad=new Map(),good=new Map()
@@ -16,10 +16,19 @@ function status(id,resolveOld=false){
  const b=bad.get(id)
  if(b?.until>now&&!(row?.ok&&row.checked>b.ts&&row.reason==='三段通过'))return -1
  if(!row)return 0
+ if(row.reason==='时长不符待复核'&&!resolveOld)return -1
  if(row.reason==='分集方式变更')return resolveOld&&/^hongguo_\d+_tv_s1_e99999$/.test(id)?0:-1
  if(row.checked&&row.reason!=='三段通过'&&(!row.ok||now-row.checked<120000))return -1
  if(row.ok&&row.reason==='三段通过')return 1
  return 0
+}
+// Only retry stale failures for an explicit Play request. Never retest
+// a retired episode shape, and do not let repeated requests hammer a source.
+function retry(id){
+ if(!media(id)||bad.get(id)?.until>Date.now())return false
+ const row=id.endsWith('_movie')?movies.open().prepare('select reason,checked from checks where id=?').get(id):
+ series.one('select reason,checked from episodes where id=?',id)
+ return !!row&&row.reason!=='分集方式变更'&&Date.now()-row.checked>180000
 }
 function pass(id){bad.delete(id);remember(good,id,Date.now()+120000)}
 function miss(id,reason){
@@ -55,4 +64,4 @@ function clean(req,out,query){
  out.body.Items=result
  }
 }
-module.exports={enabled,media,status,pass,miss,clean}
+module.exports={retry,enabled,media,status,pass,miss,clean}

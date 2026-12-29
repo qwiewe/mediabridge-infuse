@@ -1,4 +1,4 @@
-// Adapted for Infuse, 2026-12-27. SPDX-License-Identifier: AGPL-3.0-only
+// Adapted for Infuse, 2026-12-29. SPDX-License-Identifier: AGPL-3.0-only
 'use strict';
 /**
  * Emby 层路由
@@ -193,20 +193,22 @@ const layout=await startupMap(out.playlist);
  const promise=getPart(k);saved.set(k,promise);promise.catch(()=>saved.delete(k))}
  setTimeout(()=>{saved.clear()},45000).unref()}
  }
- const m=/^bytes=(\d*)-(\d*)$/.exec(req.headers.range||"");
+ const m=/^bytes=(\d*)-(\d*)$/i.exec(String(req.headers.range||'').trim());
+ if(m&&(!m[1]&&!m[2]||!Number.isSafeInteger(Number(m[1]))||!Number.isSafeInteger(Number(m[2])))){
+   res.writeHead(416,{'Content-Range':'bytes */'+offsets.at(-1)});return res.end()
+ }
  const start=m?(m[1]?Number(m[1]):Math.max(0,total-Number(m[2]))):0,end=m&&m[1]&&m[2]?Math.min(total-1,Number(m[2])):total-1;
  if(start>end){res.writeHead(416,{"Content-Range":"bytes */"+total});return res.end()}
  const h={"Content-Type":"video/mp2t","Content-Length":end-start+1,"Cache-Control":"no-store","Accept-Ranges":"bytes"};
  if(m)h["Content-Range"]="bytes "+start+"-"+end+"/"+total;
- if(out.movieId&&out.best&&start>0&&end===total-1){
- const pl=out.playlist;
- pl.repeats=pl.lastStart===start?(pl.repeats||0)+1:0;pl.lastStart=start;
- if(pl.repeats>=2&&start<total-300000)failMovie(out)
- }
+ // Repeated reads are normal when Infuse probes timestamps or seeks.
+ // Only a real segment error should invalidate the route.
  console.log("TS range",start,end,total);
  res.writeHead(m?206:200,h);res.flushHeaders();if(req.method==="HEAD")return res.end();
  const ac=new AbortController();res.once("close",()=>ac.abort());
  const begin=Date.now();let sent=0
+ const tr=out.trace,record=tr&&begin-tr.t0<90000&&(tr.reads?.length||0)<16?{lo:start,at:begin-tr.t0,up:0,stall:0,raw:0}:null
+ if(record)(tr.reads ||= []).push(record)
  if(!start&&out.movieId){
   res.once('close',()=>console.log('V9 read',out.movieId,Date.now()-begin,sent))
  }
@@ -215,15 +217,28 @@ const layout=await startupMap(out.playlist);
  const send=async b=>{for(let off=0;off<b.length;off+=262144){
  if(ac.signal.aborted)throw Error("closed")
  const part=b.subarray(off,off+262144);sent+=part.length
- if(!res.write(part))await require("events").once(res,"drain",{signal:ac.signal})
+ if(record)record.n=sent
+ if(!res.write(part)){
+   const blockTime=Date.now()
+   if(record)record.block=blockTime
+   await require("events").once(res,"drain",{signal:ac.signal})
+   if(record){record.stall+=Date.now()-blockTime;record.block=null}
+   if(!start&&out.movieId&&sent<16000000&&Date.now()-blockTime>=750)console.log('V14 client wait',out.movieId,sent,Date.now()-blockTime)
+ }
  }};
  for(let j=offsets.findIndex(x=>x>start)-1;j<parts.length&&offsets[j]<=end;j++){
+ if(ac.signal.aborted)throw Error('closed')
  const slot=offsets[j+1]-offsets[j];
  const read=getPart;
  const pending=read(j);if(!j&&parts.length>1)read(parts.length-1).catch(()=>{});
  if(foreground(out.movieId)&&j+1<parts.length&&offsets[j+1]<=end)read(j+1).catch(()=>{});
  for(let k=j+2;foreground(out.movieId)&&k<=j+(j<32?(short?5:4):2)&&k<parts.length&&offsets[k]<=end;k++)read(k).catch(()=>{});
- const before=Date.now();let b=await pending;
+ const before=Date.now()
+ if(record)record.pending=before
+ let b=await pending;
+ if(record){record.up+=Date.now()-before;record.pending=null;record.raw+=b.length}
+ if(out.playlist.align)b=out.playlist.align(j,b)
+ if(ac.signal.aborted)throw Error('closed')
  if(!start&&out.movieId&&(j===0||j===3||j<32&&Date.now()-before>600))console.log('V10 chunk',out.movieId,j,Date.now()-begin,Date.now()-before,b.length)
  if(b.length>slot){console.log("oversize",j,b.length,slot);throw Error("oversize")}
  if(b.length<slot){const tmp=Buffer.allocUnsafe(slot);tmp.fill(pad.subarray(0,188));const count=b.length/188,n=slot/188;
@@ -275,7 +290,8 @@ async function startupMap(pl){
  const short=seconds/count<5,offsets=[0]
  let saved=0
  for(let j=0;j<count;j++){
-  const slot=188*(short?Math.max(12288,Math.ceil(durations[j]*6250)):49152)
+  const slot=188*Math.max(short?Math.max(12288,Math.ceil(durations[j]*6250)):49152,
+    Math.min(66931,Math.ceil((pl.peakRate||0)*durations[j]*1.55/188)))
   const bytes=fixed.has(j)?(await fixed.get(j)).length:slot
   if(!pl.pinned.has(j))saved+=slot-bytes
   offsets.push(offsets[j]+bytes)
@@ -295,6 +311,7 @@ function sendOut(res, out) {
 function infuseEpisode(req,item){
  if(!(item?.Type==="Episode"||item?.Type==="Movie"&&/^tmdb_\d+_movie$/.test(item.Id))||!/Infuse/i.test(req.headers["user-agent"]||""))return;
  if(item.Container==="mp4"&&item.Id.startsWith("hongguo_"))return;
+ if(item.Id.includes('_tv_s')&&item.Id.endsWith('_e99999')){item.Name='全集连播';delete item.IndexNumber}
  const path=service.streamPath(item.Id,item.Id,item.Name==="全集连播"?"全集连播.ts":item.Id+".ts");
  item.Path=path;item.MediaSourceCount=1;item.Container="ts";
  item.MediaSources=[{...item.MediaSources?.[0],Id:item.Id,ItemId:item.Id,RunTimeTicks:item.RunTimeTicks,Name:"自动选线",Type:"Default",Protocol:"Http",Path:path,Container:"ts",IsRemote:true,MediaStreams:[],SupportsDirectPlay:true,SupportsDirectStream:true,SupportsTranscoding:false}];
@@ -550,12 +567,30 @@ module.exports = function routes(r) {
       return sendResult(res, denied);
     }
 
-    const out = await service.getEpisodes(params.showId, seasonIdOf(query));
+    let out = await service.getEpisodes(params.showId, seasonIdOf(query));
+    if(guard.enabled(req)&&req.socket.localPort===18086&&/^hongguo_\d+_tv(?:_s1)?$/.test(params.showId)){
+      const sid=params.showId.replace(/_s1$/,'')
+      const list=out.body?.Items||[]
+      const known=service.verifiedSeason(sid,1)
+      // Keep known entries browsable during a transient empty/partial reply.
+      if(known.length&&(!list.length||list.every(x=>x.publicOnly)||list.every(x=>x.bundleOnly)&&known.some(x=>!x.Id.endsWith('_e99999')))){
+        out={status:200,body:{Items:known,TotalRecordCount:known.length},log:'verified short drama fallback'}
+      }
+    }
     if(/Infuse/i.test(req.headers["user-agent"]||"")&&out.body?.Items?.some(ep=>ep.bundleOnly||ep.publicOnly)){
  const only=new Set(out.body.Items.filter(ep=>ep.bundleOnly||ep.publicOnly).map(ep=>ep.SeasonId));
  out.body.Items=out.body.Items.filter(ep=>ep.bundleOnly||ep.publicOnly||!only.has(ep.SeasonId));out.body.TotalRecordCount=out.body.Items.length;
 }
 guard.clean(req,out,query);
+if(guard.enabled(req)&&req.socket.localPort===18086&&out.body?.Items?.length){
+ const shows=new Map()
+ for(const ep of out.body.Items){
+   if(!ep.SeriesId||ep.publicOnly)continue
+   if(!shows.has(ep.SeriesId))shows.set(ep.SeriesId,new Map(require('./series-index').query('select id,duration from episodes where sid=? and ok=1',ep.SeriesId).map(x=>[x.id,x])))
+   const index=shows.get(ep.SeriesId).get(ep.Id)
+   if(index?.duration>0)ep.RunTimeTicks=Math.round(index.duration*1e7)
+ }
+}
 for(const ep of out.body?.Items||[])infuseEpisode(req,ep);
     service.applyUserData(out, userIdOf(query), req);
     warmEpisode(req,out.body?.Items);log.logResult(req, `分集列表 Shows/${params.showId}/Episodes`, out, q + " " + log.countOf(out, "Items"));
@@ -599,9 +634,15 @@ for(const ep of out.body?.Items||[])infuseEpisode(req,ep);
       const dto=(await service.getItems(req,params.userId,q)).body?.Items?.[0];
       if(dto)out={status:200,body:dto,log:'cached movie'}
     }
-    if(req.socket.localPort===18088&&params.itemId.includes('_tv')&&/Infuse/i.test(req.headers['user-agent']||'')){
+    if(guard.enabled(req)&&params.itemId.includes('_tv')&&(req.socket.localPort===18088||params.itemId.includes('_e')&&guard.status(params.itemId)===1)){
  const dto=service.verifiedEntry(params.itemId)
- if(dto)out={status:200,body:dto,log:'verified TV'}
+ if(dto){
+   out={status:200,body:dto,log:'verified TV'}
+   if(dto.Type==='Episode'&&req.socket.localPort===18086&&foreground(dto.Id)){
+    // Debounce rapid metadata walks. Do not start every episode in a list.
+    previewEpisode(req,dto)
+   }
+ }
  }
  if(!out)out=await service.getItem(params.itemId, service.tokenFrom(req).token);
     if(guard.enabled(req)&&guard.media(params.itemId)&&out.status===200&&!out.body?.MediaSources?.length){
@@ -628,20 +669,42 @@ for(const ep of out.body?.Items||[])infuseEpisode(req,ep);
 
     const movieAuto=/^tmdb_\d+_movie$/.test(params.itemId)&&[18086,18088].includes(req.socket.localPort)&&/Infuse/i.test(req.headers["user-agent"]||"");
     const auto=movieAuto||!/^hongguo_\d+_tv_s1_e1$/.test(params.itemId)&&metaBridge.parseItemId(params.itemId)?.episode!=null&&/Infuse/i.test(req.headers["user-agent"]||"");
-    let layout,guardedTS=false; if(guard.enabled(req)&&guard.media(params.itemId)){
+    let layout,fast,guardedTS=false; if(guard.enabled(req)&&guard.media(params.itemId)){
      const key=streamKey(req,params.itemId),old=serveDirectVideo.cache?.get(key)
      const mode=old?.until>Date.now()&&!old.out.unstable?'warm':serveDirectVideo.pending?.has(key)?'pending':'cold'
      const t0=Date.now()
      demand={id:params.itemId,until:t0+20000}
      health.prioritize(25000)
      const ready=await waitReady(req,params.itemId)
+     if(ready?.playlist){
+      const current={Id:params.itemId}
+      service.applyUserData({body:current},null,req)
+      const pos=Number(current.UserData?.PlaybackPositionTicks||0)/1e7
+      if(Math.abs(pos-(ready.playlist.resumeSec||0))>3){
+       ready.playlist.resumeSec=pos
+       ready.playlist.resumeParts=null
+      }
+     }
      console.log('V8 playback',params.itemId,mode,Date.now()-t0,ready?'ok':'failed')
      guardedTS=!!ready?.playlist
      if(guardedTS){
-      layout=await startupMap(ready.playlist)
+      const pl=ready.playlist
+      pl.playedLocally=true
+      if(pl.indexBroken&&!pl.readers){pl.indexDecision=null;pl.indexTask=null;pl.indexBroken=false}
+      // If the audit finished while a prior search was preparing this item,
+      // reconsider eligibility once, before committing to a byte layout.
+      ensureIndex(ready,req.socket.localPort,params.itemId,true)
+      fast=await indexed.choose(ready)
+      layout=fast||await startupMap(pl)
+      pl.contentType=fast?'mkv':'ts'
+      if(fast&&pl.resumeSec>1){
+        // Read at the saved position while Infuse opens the header.
+        const start=fast.ms.findIndex(t=>t>pl.resumeSec*1000)-1
+        if(start>2&&start<fast.count)fast.read(start).catch(()=>{})
+      }
       console.log('V11 saved',params.itemId,layout?.saved||0)
       if(timings.size>=80)timings.delete(timings.keys().next().value)
-      timings.set(streamKey(req,params.itemId),{t0,ms:Date.now()-t0,mode})
+      timings.set(streamKey(req,params.itemId),{t0,ms:Date.now()-t0,mode,format:fast?'mkv':'ts'})
      }
      if(!ready){const unavailable={MediaSources:[],ErrorCode:'NoCompatibleStream'};log.logResult(req,'播放信息 Items/'+params.itemId+'/PlaybackInfo',{status:200,log:'no compatible stream'},' MediaSources=0');return sendJson(res,200,unavailable)}
     }
@@ -650,7 +713,12 @@ for(const ep of out.body?.Items||[])infuseEpisode(req,ep);
      const ep={Type:movieAuto?"Movie":"Episode",Id:params.itemId,MediaSources:out.body.MediaSources};service.applyUserData({body:ep},null,req);infuseEpisode(req,ep);
      const src=ep.MediaSources[0];
      if(layout){src.Size=layout.Size;src.RunTimeTicks=layout.RunTimeTicks;src.Bitrate=Math.round(layout.Size*8e7/layout.RunTimeTicks)}
-     src.RequiredHttpHeaders={};src.DirectStreamUrl="/videos/"+encodeURIComponent(ep.Id)+"/stream.ts?MediaSourceId="+encodeURIComponent(ep.Id)+"&Static=true&api_key="+encodeURIComponent(service.tokenFrom(req).token);
+     if(fast){
+       src.Container='mkv'
+       src.Path=service.streamPath(ep.Id,ep.Id,ep.Id+'.mkv')
+       src.MediaStreams=[{Type:'Video',Index:0,Codec:'h264',Width:fast.width,Height:fast.height,IsDefault:true,IsExternal:false},{Type:'Audio',Index:1,Codec:'aac',IsDefault:true,IsExternal:false}]
+     }
+     src.RequiredHttpHeaders={};src.DirectStreamUrl="/videos/"+encodeURIComponent(ep.Id)+"/stream."+src.Container+"?MediaSourceId="+encodeURIComponent(ep.Id)+"&Static=true&api_key="+encodeURIComponent(service.tokenFrom(req).token);
      out.body.MediaSources=[src];out.log="Infuse auto";if(movieAuto)warmEpisode(req,[ep]);
     }
     log.logResult(req, `播放信息 Items/${params.itemId}/PlaybackInfo`, out, q + " " + log.countOf(out, "MediaSources"));
@@ -674,7 +742,7 @@ for(const ep of out.body?.Items||[])infuseEpisode(req,ep);
     }
 
     const autoPath=guard.enabled(req)&&guard.media(params.itemId)&&Buffer.from(params.itemId).toString('base64url')===params.token
-    if(autoPath)return serveDirectVideo(req,res,{params:{itemId:params.itemId,file:'stream.ts'},query:new URLSearchParams({MediaSourceId:params.itemId}),pathname:''})
+    if(autoPath)return serveDirectVideo(req,res,{params:{itemId:params.itemId,file:params.file?.endsWith('.mkv')?'stream.mkv':'stream.ts'},query:new URLSearchParams({MediaSourceId:params.itemId}),pathname:''})
     const src = service.decodeSourceToken(params.token);
     if (!src) {
       console.log(`  ✘ emby 拉流 Items/${params.itemId}/Stream → HTTP 400  token 认不出：[redacted]${log.clientTag(req)}`);
@@ -713,17 +781,44 @@ for(const ep of out.body?.Items||[])infuseEpisode(req,ep);
    */
   // One resolved stream is shared by PlaybackInfo, direct URL, Path and range retries.
   const guard=require('./playback-guard')
+  const indexed=require('./speed-view')
   const timings=new Map();const streamKey=(req,id)=>JSON.stringify([req.socket.localPort,req.headers.host,req.headers['user-agent'],id,id])
+  // A search or prefetch HTTP socket may be closed before source lookup
+  // finishes. Capture the already-authorized listener before the first await.
+  function eligibleForIndex(id) {
+    try{
+     const item=id.endsWith('_movie')?
+       require('./movie-index').open().prepare("select 1 from checks where id=? and ok=1 and reason='三段通过'").get(id):
+       require('./series-index').one("select 1 from episodes where id=? and ok=1 and reason='三段通过'",id)
+     return !!item
+    }catch{return false}
+  }
+  function ensureIndex(out,port,id,requested) {
+    const pl=out?.playlist
+    if(!pl?.pinned||pl.indexTask||pl.indexDecision!==undefined||pl.indexBroken||
+       pl.contentType==='ts'||pl.byteMap||pl.started||pl.indexStarted||out.unstable||
+       ![18086,18088].includes(port)||!eligibleForIndex(id))return
+    if(requested){
+     console.log('V25 early',id,'late eligible')
+     pl.preparingPreview=false
+    }
+    indexed.begin(out,port)
+  }
   async function prepare(req,id){
+   const port=req.socket.localPort,canIndex=guard.enabled(req)&&guard.media(id)
    const k=streamKey(req,id),cache=serveDirectVideo.cache ||= new Map(),pending=serveDirectVideo.pending ||= new Map()
    const cached=cache.get(k)
    if(cached&&(cached.until>Date.now()||cached.out.playlist?.readers)&&!cached.out.unstable)return cached.out
    if(pending.has(k))return pending.get(k)
-   if(guard.status(id,true)<0)return null
+   if(guard.status(id,true)<0&&!(demand?.id===id&&demand.until>Date.now()&&guard.retry(id)))return null
    let work
    work=(async()=>{
     let out
     try{
+     // Server-local indicators, independent of the user-supplied URL or headers.
+     req.isRequestedPlayback=()=>demand?.id===id&&demand.until>Date.now()
+     req.verifiedInfusePort=canIndex?port:null
+     req.mayReadAhead=()=>foreground(id)
      out=await service.resolveStream(id,id,req)
      if(!out?.playlist&&!out?.relay&&!out?.stream){
       guard.miss(id,out?.status===404?'no-source':'no-stream');return null
@@ -732,11 +827,17 @@ for(const ep of out.body?.Items||[])infuseEpisode(req,ep);
       const ep={Id:id};service.applyUserData({body:ep},null,req)
       out.playlist.resumeSec=(ep.UserData?.PlaybackPositionTicks||0)/1e7
       out.movieId=id
-      if(foreground(id)&&out.playlist.text.includes('#EXTINF'))prime(out.playlist,req.socket.localPort,id)
+      const speculative=!req.isRequestedPlayback()&&req.method!=='POST'
+      out.playlist.mayReadAhead=()=>foreground(id)
+      out.playlist.priorityRead=()=>demand?.id===id&&demand.until>Date.now()
+      if(foreground(id)&&out.playlist.text.includes('#EXTINF'))prime(out.playlist,port,id,speculative)
       if(cache.size>=3&&!cache.has(k)){
-       const old=[...cache].find(([,v])=>!v.out.playlist?.readers)
-       cache.delete(old?.[0]||cache.keys().next().value)
+       const candidates=[...cache].filter(([,v])=>!v.out.playlist?.readers)
+       const old=candidates.find(([,v])=>v.out.playlist?.preparingPreview&&!v.out.playlist?.playedLocally&&v.out.movieId!==demand?.id)||candidates.find(([,v])=>v.out.movieId!==demand?.id)
+       if(old)cache.delete(old[0]);else if(cache.size>=6)return null
       }
+      out.playlist.preparingPreview=!(demand?.id===id&&demand.until>Date.now())
+      if(canIndex)ensureIndex(out,port,id,false)
       cache.set(k,{out,until:Date.now()+120000})
      }
      guard.pass(id);return out
@@ -750,22 +851,28 @@ for(const ep of out.body?.Items||[])infuseEpisode(req,ep);
    try{return await Promise.race([prepare(req,id),new Promise(resolve=>{timer=setTimeout(()=>{console.log('Infuse preparation timeout',id);resolve(null)},24000);timer.unref()})])}
    finally{clearTimeout(timer)}
   }
-  function prime(pl,port,id){
+  function prime(pl,port,id,speculative=false){
   if(pl.warm)return
   const urls=pl.text.split(/\r?\n/).map(x=>x.trim()).filter(x=>x&&!x.startsWith('#'))
   const ds=Array.from(pl.text.matchAll(/#EXTINF:([0-9.]+)/g),x=>Number(x[1]))
   if(!urls.length||ds.length!==urls.length)return
   let max=0,seconds=0
   while(max<Math.min(32,urls.length)&&seconds<112)seconds+=ds[max++]
+  const shortEpisode=ds.reduce((a,b)=>a+b,0)<=200&&urls.length<=55
+  if(shortEpisode)max=urls.length
+  // A GET caused by a thumbnail walk should not trigger 32 extra segments.
+  // Only use this small window when there was no explicit play.
+  const small=speculative&&id.includes('_tv_s')&&!pl.text.includes('#EXT-X-DISCONTINUITY')
+  if(small)max=Math.min(max,6)
   const warm=pl.warm=new Map(),started=Date.now()
   let next=0,size=0
   async function fill(){
-   while(foreground(id)&&next<max&&size<10500000&&Date.now()-started<12500){
+   while(foreground(id)&&next<max&&size<(shortEpisode?22000000:14500000)&&Date.now()-started<14000){
     const n=next++
     if(pl.pinned?.has(n))continue
     try{
      const u=new URL(urls[n]);if(!u.pathname.startsWith('/api/emby/hls/'))break
-     const f=n===3&&pl.early||require('./segment-cache')(port,u,pl.rows?.[n])
+     const f=n===3&&pl.early||require('./segment-cache')(port,u,pl.rows?.[n],false,()=>demand?.id===id&&demand.until>Date.now())
      warm.set(n,f);const b=await f;size+=b.length
      if(!pl.layoutPending)(pl.completed ||= new Map()).set(n,b)
     }catch{warm.delete(n);break}
@@ -773,9 +880,18 @@ for(const ep of out.body?.Items||[])infuseEpisode(req,ep);
   }
   // Keep at most three speculative reads at once. Lower bitrate material needs
   // more chunks to satisfy the player's first buffer, under the same byte budget.
-  Promise.all([fill(),fill(),fill()]).catch(()=>{})
+  Promise.all(small?[fill()]:[fill(),fill(),fill()]).catch(()=>{})
  }
  let busy=false,lastWarm=0
+ const recentViews=new Map()
+ function previewEpisode(req,dto){
+  const id=dto.Id,now=Date.now()
+  if(!guard.media(id)||demand?.until>now||!health.recall(id)?.length)return
+  const prev=recentViews.get(id)
+  if(recentViews.size>=100)recentViews.clear()
+  recentViews.set(id,now)
+  if(prev&&now-prev<1800&&now-lastWarm>3500&&!busy)warmEpisode(req,[dto])
+ }
  function earlyMovie(req,term){
   if(term.length<2||term.length>80||busy)return
   try{
@@ -830,11 +946,32 @@ for(const ep of out.body?.Items||[])infuseEpisode(req,ep);
      }
      const out=prev?.out.unstable&&prev.until>Date.now()&&range&&!/^bytes=0-/.test(range)?prev.out:await prepare(req,params.itemId)
      if(!out)return sendJson(res,503,{error:'暂无可用线路，正在复检'})
+     if(res.destroyed)return
      const rec=serveDirectVideo.cache?.get(streamKey(req,params.itemId))
      if(out.playlist&&rec?.out===out){
       const pl=out.playlist;pl.readers=(pl.readers||0)+1
       rec.until=Date.now()+120000
       res.once('close',()=>{pl.readers--;rec.until=Date.now()+120000})
+     }
+     const pl=out.playlist,trace=timings.get(streamKey(req,params.itemId))
+     if(pl){
+       const ext=String(params.file||'stream').toLowerCase()
+       if(ext==='stream.mkv'||ext==='stream'&&pl.contentType!=='ts'){
+          // The native client may probe the stream before PlaybackInfo.
+          // Use the same file mapping for its future ranges and play request.
+          ensureIndex(out,req.socket.localPort,params.itemId,false)
+          const view=await indexed.choose(out)
+          if(res.destroyed)return
+          if(view){
+            pl.contentType='mkv'
+            if(!pl.indexStarted)console.log('V19 first',out.movieId,ext,trace?.mode||'preview')
+            pl.indexStarted=true
+            return indexed.serve(req,res,out,view,trace)
+          }
+       }
+       if(trace?.format==='mkv')console.log('V19 trace',out.movieId,'ts-request',ext)
+       if(ext==='stream'&&!pl.indexTask)pl.contentType='ts'
+       out.trace=trace
      }
      return serveStream(req,res,out,'videos/'+params.itemId+'/stream')
     }
@@ -1367,7 +1504,9 @@ for(const ep of out.body?.Items||[])infuseEpisode(req,ep);
       const out = service.recordPlayback(req, kind, body);
       if(out.status===204&&guard.enabled(req)){
        if(kind==='start'){
+        if(process.env.MB_FOLLOW==='1'&&body.ItemId?.includes('_tv_s'))try{require('./series-index').prioritizeEpisode(body.ItemId)}catch(e){console.warn('queue siblings',e.code||e.name)}
         const key=streamKey(req,body.ItemId),t=timings.get(key)
+        indexed.report(t,body.ItemId)
         timings.delete(key)
         if(t&&Date.now()-t.t0<120000)console.log("V10 start",body.ItemId,t.mode,t.ms,Date.now()-t.t0)
         health.prioritize(6500);demand={id:body.ItemId,until:Date.now()+12000}}

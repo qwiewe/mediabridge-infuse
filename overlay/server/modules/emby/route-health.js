@@ -1,4 +1,4 @@
-// Adapted for Infuse, 2026-12-27. SPDX-License-Identifier: AGPL-3.0-only
+// Adapted for Infuse, 2026-12-29. SPDX-License-Identifier: AGPL-3.0-only
 'use strict'
 // Store only opaque plugin refs, never resolved URLs, authentication headers or segments.
 const fs=require('node:fs'),{DatabaseSync}=require('node:sqlite')
@@ -36,7 +36,7 @@ function sample(id,key,ms,why='',site=''){
  const prev=recent?old.ms:0
  const avg=ok?Math.round(prev?prev*0.55+ms*0.45:ms):prev
  const bad=ok?0:Math.min(6,1+(recent?old.bad:0))
- const wait=global||ok?0:Math.min(hour,(/oversize|format|large|时间轴异常|无视频/.test(why)?600000:90000)*2**(bad-1))
+ const wait=global||ok?0:Math.min(hour,(/http404|http403|not-playlist|runtime|audio/.test(why)?1800000:/oversize|format|large|时间轴异常|无视频/.test(why)?600000:90000)*2**(bad-1))
  put.run(a,k,avg,Math.min(1000,(recent?old.n:0)+Number(ok)),bad,wait?now+wait:0,now,why)
  }
  })
@@ -49,7 +49,7 @@ function order(id,rows,audit=false){
  const r=query.get(id,hash(m.Id)),site=m._site&&query.get('@',m._site)
  const trust=r&&r.n&&r.ts>now-12*hour
  const speed=trust?r.ms:site?.n&&site.ts>now-2*hour?site.ms+1000:5200
- const score=speed+(r?.bad||0)*2300+Math.min(3,site?.bad||0)*500+(trust?-1900:0)+j*12
+ const score=speed+(r?.bad||0)*2300+Math.min(4,site&&site.ts>now-hour?site.bad:0)*900+(trust?-1900:0)+j*12
  return {m,score,cold:r?.until>now}
  }).sort((a,b)=>a.score-b.score)
  const hot=result.filter(x=>!x.cold).map(x=>x.m),cold=result.filter(x=>x.cold).map(x=>x.m)
@@ -57,8 +57,9 @@ function order(id,rows,audit=false){
  return {hot:audit||!hot.length?[...hot,...cold]:hot,cold:audit||!hot.length?[]:cold}
  },{hot:rows,cold:[]})
 }
-function remember(id,rows,best){
+function remember(id,rows,best,full=true){
  if(!best||!rows?.length)return
+ if(full&&rows.some(x=>x._hint))safe(d=>require('./fast-route').save(d,id,rows,best,hash))
  const refs=rows.filter(x=>x.Id?.startsWith('mbp:')&&x.Id.length<=4096)
  .map(x=>({Id:x.Id,_site:x._site||''})).sort((a,b)=>Number(hash(b.Id)===best)-Number(hash(a.Id)===best)).slice(0,10)
  if(!refs.length||hash(refs[0].Id)!==best)return

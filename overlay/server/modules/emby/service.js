@@ -1,4 +1,4 @@
-// Adapted for Infuse, 2026-12-27. SPDX-License-Identifier: AGPL-3.0-only
+// Adapted for Infuse, 2026-12-29. SPDX-License-Identifier: AGPL-3.0-only
 'use strict';
 /**
  * Emby 层服务：服务器标识、登录校验、用户资料、条目（元数据一律走插件，本层不认识具体域）
@@ -1141,10 +1141,11 @@ async function progressItem(r, accountId) {
  const item=verifiedEntry(r.item_id);if(item)return applyProgressToItem(item,progressOf(accountId,r.item_id))
  if(verified())return null
  }
- if(verified()&&r.item_id.endsWith('_movie')){
+ if(moviesOn()&&r.item_id.endsWith('_movie')&&movieIndex.open().prepare('select 1 from checks where id=? and ok=1').get(r.item_id)){
  const item=indexedList(new URLSearchParams({Ids:r.item_id})).body.Items[0]
  return item?applyProgressToItem(item,progressOf(accountId,r.item_id)):null
  }
+  if(verified()&&r.item_id.endsWith('_movie'))return null
   const p = metaBridge.parseItemId(r.item_id);
   if (!p) return null;
   const domain = p.domain;
@@ -1268,7 +1269,15 @@ function episodeDTO(r){
  year:type==='Episode'?info.year||meta.year:meta.year,overview:type==='Episode'?info.overview:meta.overview,
  premiereDate:type==='Episode'?info.date:undefined,communityRating:meta.rating,
  providerIds:type==='Series'?{[metaBridge.providerIdKey(sid.split('_')[0])]:sid.split('_')[1]}:{},
- posterUrl:meta.poster,backdropUrl:type==='Series'?meta.backdrop:undefined})
+ // These covers already live in the series index. Avoid writing them
+ // again on every scan, and resolve a bare image request from that index.
+ posterUrl:undefined,backdropUrl:undefined})
+ if(meta.poster){
+   const tag=imageTag(id,meta.poster)
+   item.ImageTags={Primary:tag};item.PrimaryImageTag=tag;item.PrimaryImageItemId=id
+   item.PrimaryImageAspectRatio=0.6666667
+ }
+ if(type==='Series'&&meta.backdrop)item.BackdropImageTags=[imageTag(id,meta.backdrop)]
  item.UserData.Key=id;item.LocationType='FileSystem';item.IsFolder=type!=='Episode'
  item.Path='/media/'+view.id+'/'+sid+(type==='Series'?'':'/'+season)+(type==='Episode'?'/'+id+'.ts':'')
  item.DateCreated=new Date(r.first||r.added).toISOString()
@@ -1309,12 +1318,17 @@ function seriesPage(q,latest=false){
  bind.push(...ids)
  const suffix=' from ('+union+')'+filter
  const total=series.one("select count(*) n"+suffix,...bind).n
+ if(val('Limit')==='0'&&!latest)return {status:200,body:{Items:[],StartIndex:start,TotalRecordCount:total},log:'verified series count '+total}
  const dir=val('SortOrder').toLowerCase()==='descending'?'desc':'asc'
  const order=latest?'last desc':/datecreated/i.test(val('SortBy'))?'first '+dir:'name collate nocase '+dir
  const items=series.query("select *"+suffix+" order by "+order+",sid,sn,en limit ? offset ?",...bind,limit,start).map(episodeDTO)
  return {status:200,body:latest?items:{Items:items,StartIndex:start,TotalRecordCount:total},log:'verified series '+(view?.kind||'all')+' '+types+' '+start+' + '+items.length+' / '+total}
 }
 function verifiedEntry(id){
+ if(/^(?:tmdb|hongguo)_\d+_tv_s\d+_e\d+$/.test(id)){
+   const row=series.one("select e.id,e.sid,e.sn,e.en,e.stop,s.title name,s.kind,s.meta,e.title,e.season,e.info,e.duration,e.added,'Episode' type,e.added first,e.added last,1 n,1 seasons from episodes e join shows s on s.id=e.sid where e.id=? and e.ok=1",id)
+   return row?episodeDTO(row):null
+ }
  const match=id.match(/_tv(?:_s(\d+)(?:_e(\d+))?)?$/)
  if(!match)return null
  const type=match[2]?'Episode':match[1]?'Season':'Series'
@@ -1331,6 +1345,7 @@ function indexedList(query,latest=false){
  const q=new URLSearchParams(query);
  if(latest){q.set('SortBy','DateCreated');q.set('SortOrder','Descending')}
  const page=movieIndex.page(q,latest?20:50,verified());
+ if(q.get('Limit')==='0'&&!latest&&verified())return {status:200,body:{Items:[],StartIndex:page.start,TotalRecordCount:page.total},log:'verified movie count '+page.total}
  const Items=page.items.map(x=>{
  const item=homeItemDto({...x,poster:undefined,backdrop:undefined},movieID);
  if(x.poster){item.ImageTags={Primary:imageTag(x.id,x.poster)};item.PrimaryImageAspectRatio=0.667}
@@ -2659,8 +2674,17 @@ async function getEpisodes(showId, seasonId) {
     return { status: 404, body: { error: '没有这个剧' }, log: `Id 不是剧 → 404：${showId}` };
   }
   if(!seasonId&&show.season===null){
-const seasons=(await getSeasons(showId)).body.Items||[];const items=[];
-for(const se of seasons){const part=await getEpisodes(showId,se.Id);items.push(...(part.body.Items||[]))}
+const schedule=await getSeasons(showId)
+if(schedule.status!==200)return schedule
+const seasons=schedule.body.Items||[],items=[],groups=[]
+let idx=0
+const load=async()=>{while(idx<seasons.length){
+ const k=idx++
+ const part=await getEpisodes(showId,seasons[k].Id).catch(()=>null)
+ groups[k]=part?.body?.Items||[]
+}}
+await Promise.all([load(),load(),load()])
+for(const group of groups)items.push(...group)
 return {status:200,body:{Items:items,TotalRecordCount:items.length},log:"all episodes "+items.length}}
 const pathSeason = show.season; // 路径给的是季 → 剧号与季号都从它来
 
@@ -2747,12 +2771,24 @@ const pathSeason = show.season; // 路径给的是季 → 剧号与季号都从�
   if(show.domain==="hongguo"&&n===1&&items.length&&seriesName){
  const preview=items.length<=3&&items[0].IndexNumber===1?firstPublic:null;
  const extra=await bundleRows(seriesName,show.entryId,showLook.item?.year,showLook.item?.cast||[]);
+ // Reuse only the verified layout's total if a provider request is temporarily
+ // unavailable. The current candidate still has to cover exactly 1..total.
+ if(extra.separate&&!totals.has(String(show.entryId))&&moviesOn()){
+  const prior=series.one("select max(coalesce(stop,en)) total,count(*) n,sum(coalesce(stop,en)-en+1) coverage,min(en) first,sum(ok) proven from episodes where sid=? and sn=? and en<99999 and reason is not '分集方式变更'",showKey,n)
+  if(prior?.proven&&prior.first===1&&prior.coverage===prior.total&&prior.total>1&&prior.total<=5000&&prior.n>=2){
+    if(totals.size>=256)totals.delete(totals.keys().next().value)
+    totals.set(String(show.entryId),prior.total)
+  }
+ }
 
  if(extra.separate&&!totals.has(String(show.entryId)))await firstPublic;
  let groups=episodeGroups(extra.exact||[],totals.get(String(show.entryId)),showLook.item?.year);
  if(groups.length&&extra.length&&groups[0].sites.length){
+  const proven=series.one("select 1 from episodes where sid=? and sn=? and ok=1 and en<>99999 and checked>? limit 1",showKey,n,Date.now()-7*86400000)
+  if(!proven){
   const checks=await Promise.all(groups[0].sites.slice(0,4).map(x=>testIndexed(x.detail.lines[0].target.ref)));
   if(!checks.some(Boolean))groups=[];
+  }
  }
 
  if(groups.length){
@@ -3041,6 +3077,7 @@ async function getItem(itemId, token = '') {
   let found = null;
   let name = '';
   let year = '';
+  let seasonYear=0,sameDay=false,episodeCount=0
 
   /* 按 `shape` 分派：季 / 集复用列表实现再挑出那一条；剧 / 影直接按域坐标反查（rich 版）。
    * 「哪种 id 归哪一支」只此一处（见 meta-bridge 的 parseItemId 回的 `shape`）。 */
@@ -3050,8 +3087,18 @@ async function getItem(itemId, token = '') {
       const out = await getEpisodes(showKey, metaBridge.itemId(p.domain, 'tv', p.entryId, p.season));
       if (out.status !== 200) return out;
       found = (out.body.Items || []).find((i) => i.Id === itemId);
+      if(found && p.domain==='tmdb'){
+        const dates=(out.body.Items||[]).map(x=>String(x.PremiereDate||'').slice(0,10)).filter(Boolean).sort()
+        seasonYear=Number(dates[0]?.slice(0,4))||Number(found.ProductionYear)||0
+        episodeCount=out.body.Items.length
+        sameDay=dates.filter(v=>v===found.PremiereDate?.slice(0,10)).length>1
+      }
       // Old Infuse entries may refer to a complete edition even after the provider
       // starts listing separate episodes. Only the same show's actual full edition is safe.
+      if(!found&&p.domain==='hongguo'&&p.season===1&&p.episode>0&&p.episode!==99999&&moviesOn()){
+        const old=series.one("select id,en,stop from episodes where id=? and sid=? and ok=1 and reason is not '分集方式变更'",itemId,showKey)
+        if(old) return {status:503,body:{error:'分集来源暂时缺失'},log:'awaiting a consistent episode layout'}
+      }
       if(!found && p.domain==='hongguo' && p.season===1 && p.episode===99999 && moviesOn()){
         const first=out.body.Items?.[0]
         const old=series.one('select e.id from episodes e where e.id=? and e.sid=? and e.en=99999',itemId,showKey)
@@ -3124,22 +3171,41 @@ async function getItem(itemId, token = '') {
    * emby 这条链与 web 的聚合搜索**共用同一套**：`aggregateDetail` 内部那发搜索
    * 也把模板参数原样带下去了（否则会退回内置的 0.85 / 8）。 */
   if(found.publicOnly)return {status:200,body:found,log:"官网公开 MP4"};
-  const full=p.domain==='hongguo'&&p.episode===99999;let hit = found.indexedSources?{ok:true,sites:found.indexedSources}:full?{ok:true,sites:await bundleRows(name)}:await agg.detail(
-    Object.assign(
-      {
-        ...(p.domain === 'tmdb' ? {maxItems: 5} : {}),
-        name,
-        year,
-        domain: p.domain,
-        /* 直绑坐标（契约 `binds`）：条目 Id 里解出的 entryId 一并交给聚合层 —— 它据此先问**声明认领该域**
-         * 的源插件（按 entryId 直调 detail），失败才回落按名搜。这一格是 emby 链传入的**唯一入口**：
-         * 没它聚合层永远走不到直绑（web / 出口插件只给 name）。解不出 entryId 时留空，直绑自动跳过。 */
-        entryId: p.entryId,
-        originalName: found.OriginalTitle || '',
-      },
-      wantLocator(p)
-    )
-  );
+  const matcher=require('./match-v13')
+  const full=p.domain==='hongguo'&&p.episode===99999
+  const later=p.domain==='tmdb'&&p.shape==='episode'&&p.season>1&&moviesOn()
+  if(p.domain==='tmdb'&&moviesOn())name=await matcher.localized(p.type,String(p.entryId),name)
+  const context={name,year,type:p.type,sn:p.season,en:p.episode,found,epName:found.Name,date:found.PremiereDate,seasonYear,sameDay,total:episodeCount}
+  const standard=()=>agg.detail({
+    ...(p.domain==='tmdb'?{maxItems:5}:{}),name,year,domain:p.domain,entryId:p.entryId,
+    originalName:found.OriginalTitle||'',...wantLocator(p)
+  })
+  let hit
+  if(found.indexedSources)hit={ok:true,sites:found.indexedSources}
+  else if(full)hit={ok:true,sites:await bundleRows(name)}
+  else if(later){
+    const precise=await matcher.extra(agg,context).catch(()=>[])
+    if(precise.length)hit={ok:true,sites:precise}
+    else{
+      const original=await standard()
+      // Preserve e.g. other providers' native ID bindings. CMS fallback
+      // must still match the series, the season and the specific episode.
+      hit={...original,sites:(original.sites||[]).flatMap(x=>{
+        if(x.source!=='yunvod/default')return [x]
+        if(!x.detail||!matcher.seasonOK(x.detail.name,x.detail.year,context))return []
+        const declared=matcher.showName(x.detail.name).sn===p.season
+        const lines=x.detail.lines.filter(l=>l.target?.ref&&matcher.episodeMatch(l.target.name,context,declared))
+        return lines.length?[{...x,detail:{...x.detail,lines},variants:[]}]:[]
+      })}
+    }
+  }else hit=await standard()
+  if(moviesOn()&&p.domain==='tmdb'&&p.type==='movie'&&year){
+    const known=(hit.sites||[]).filter(x=>x.detail?.lines?.some(l=>l.items?.length))
+    if(known.length<3){
+      const extras=await matcher.extra(agg,context,known).catch(()=>[])
+      if(extras.length)hit={...hit,ok:true,sites:[...(hit.sites||[]),...extras]}
+    }
+  }
   if(p.domain==="tmdb" && p.type==="movie" && year && !(hit.sites||[]).some(x=>x.detail?.lines?.length)){
     const part=String(found.OriginalTitle||"").match(/\bpart\s+([1-9])\b/i);
     const title=String(name||"").trim();
@@ -3161,29 +3227,14 @@ async function getItem(itemId, token = '') {
  if(alt.ok)hit={...alt,sites:(alt.sites||[]).filter(x=>norm(x.detail?.name)===norm(name)).map(x=>({...x,variants:[]}))};
  }
 
-  if(p.shape==="episode" && ((p.domain==="tmdb" && found.PremiereDate && (/第.*期|加更|正片/.test(found.Name)||!(hit.sites||[]).some(x=>x.key==="ruyi"&&x.detail?.lines?.some(l=>l.target)))))){
-    const stamp=String(found.PremiereDate||"").slice(0,10).replace(/-/g,"");
-    const extra=await agg.detail({domain:"tmdb",name,year: p.domain==="tmdb"?year:undefined,pick:"items",maxItems:5,minScore:0.99}).catch(()=>null);
-    const more=[];
-    for(const x of extra?.sites||[]){
-      if(!x.detail||x.detail.name.trim()!==name.trim())continue;
-      const lines=[];
-      for(const l of x.detail.lines||[]){
-        const clean=v=>String(v||"").normalize("NFKC").replace(/[\s()（）·]/g,"");
- const title=clean(found.Name).split(/[:：]/)[0],match=title.match(/^第0*(\d+)期([上中下]?)/);
- const tag=match?match[2]:"";
- const targets=(l.items||[]).filter(t=>{
- const v=clean(t.name).replace(/[-.年月日\/]/g,"");
- if(!match)return v===stamp&&stamp.length===8;
- const date=v.match(/^第?(\d{8})期?(.*)$/);if(date&&date[1]!==stamp)return false;
- const rem=date?date[2]:v;
- if(date&&rem===tag)return true;
- const index=rem.match(/^第0*(\d+)期([上中下]?)$/);return !!index&&index[1]===match[1]&&index[2]===tag});
- if(targets.length===1)lines.push({...l,flag:l.flag+(p.domain==="hongguo"?" · 全集":" · "+stamp),target:targets[0],items:[targets[0]]});
-      }
-      if(lines.length)more.push({...x,detail:{...x.detail,lines},variants:[]});
+  if(!later&&p.shape==='episode'&&p.domain==='tmdb'&&found.PremiereDate&&moviesOn()){
+    const hasTarget=hit.sites?.some(x=>x.detail?.lines?.some(l=>l.target?.ref))
+    const byDate=/第.*期|加更|正片/.test(found.Name)
+    const directSites=(hit.sites||[]).filter(x=>x.detail?.lines?.some(l=>l.target?.ref))
+    if(byDate||!hasTarget||directSites.length<=1){
+      const extra=await matcher.extra(agg,context,byDate?[]:directSites).catch(()=>[])
+      if(extra.length)hit={...hit,ok:true,sites:byDate?extra:[...directSites,...extra]}
     }
-    if(more.length)hit={...extra,ok:true,sites:more};
   }
   if(found.Type==="Episode")delete found.MediaSources;
   if (!hit.ok) {
@@ -3310,6 +3361,8 @@ async function getItem(itemId, token = '') {
             })
           );
           Object.defineProperty(sources.at(-1),'_site',{value:health.hash([entry.source,siteKey,line.flag].join('|'))})
+          const hint=require('./fast-route').descriptor(entry,det,line,t)
+          if(hint)Object.defineProperty(sources.at(-1),'_hint',{value:hint})
         });
       }
     }
@@ -4054,16 +4107,38 @@ async function resolveStream(itemId, src, req) {
 
   console.log('VODtime resolve');const auto=src===itemId||!src;let info;
   if(auto&&confirmed.get(itemId)?.until>Date.now())return {status:200,relay:{url:confirmed.get(itemId).media.url,headers:{},label:"红果公开集"},log:"红果公开 MP4"};
-  let saved=false;
+  let saved=false,fromHint=false;
  if(auto){
  const inf=moviesOn()&&/Infuse/i.test(req.headers?.['user-agent']||'')
- const quick=inf&&!req.audit&&!req.freshMovie?(health.recall(itemId)||(p.type==='movie'?movieIndex.recall(itemId):null)):null;
+ let quick=inf&&!req.audit&&!req.freshMovie?(health.recall(itemId)||(p.type==='movie'?movieIndex.recall(itemId):null)):null;
+ if(!quick?.length&&inf&&!req.audit&&!req.freshMovie){
+   try{
+    const ok=p.type==='movie'?movieIndex.open().prepare('select ok from checks where id=?').get(itemId):series.one('select ok from episodes where id=?',itemId)
+    if(ok?.ok)quick=await require('./fast-route').reuse(health.open(),itemId,agg,mbpSourceId,health.hash)
+    if(quick?.length){fromHint=true;console.log('V16 catalogue hit',itemId,quick.length)}
+    if(!quick?.length&&ok?.ok){
+      const start=Date.now()
+      quick=await require('./speed-catalog').recover({h:health.open(),movies:movieIndex.open(),series,agg,pack:mbpSourceId,unpack:parseMbpSourceId,hash:health.hash},itemId)
+      if(quick?.length){
+        console.log('V24 hit',itemId,quick.length,Date.now()-start)
+      }
+    }
+   }catch{}
+ }
  if(quick?.length){info={body:{MediaSources:quick}};saved=true;console.log('VODtime saved routes')}
  else info=req.auditItem||await getItem(itemId);if(!info.body?.MediaSources?.length)return {status:404,body:{error:"当前没有匹配的节目线路"},log:"无匹配线路"};console.log('VODtime metadata');src=info.body?.MediaSources?.[0]?.Id||src}
   if(src===itemId&&info?.body?.Container==="mp4"&&p.domain==="hongguo"){
  const clip=await publicEpisode(itemId);
  if(clip)return {status:200,relay:{url:clip.url,headers:{},label:"红果公开集"},log:"红果公开 MP4"};
  }
+  let expected=0
+  const clockPolicy=require('./duration-policy')
+  if(auto&&moviesOn()&&p.domain==='tmdb'){
+    try{
+     expected=clockPolicy.expected(health.open(),itemId,info?.body?.RunTimeTicks)
+     if(!expected&&p.shape==='episode')expected=Number(series.one("select json_extract(info,'$.runtime') ticks from episodes where id=?",itemId)?.ticks||0)/1e7
+    }catch{}
+  }
   const parsed = parseMbpSourceId(src);
   if (!parsed) {
     /* 认不出多半是**旧版客户端缓存下来的**版本 Id（这一版换了 Id 的载荷，按 ADR-0034 不留双读）。
@@ -4088,7 +4163,11 @@ try{const x=await fetch(link.url,{headers:{...link.headers,Range:"bytes=0-1023"}
  const t=r.playlist.text;
 if(t.includes("#EXT-X-KEY")&&!/#EXT-X-(MAP|BYTERANGE)/.test(t)&&/Infuse/i.test(req.headers["user-agent"]||"")){
 try{const port=instance.current().port;const rows=require("./vod-hls")(t,port);
-if(auto&&moviesOn()&&(p.type==='movie'||p.shape==='episode')&&rows.length){r.playlist.rows=rows;return true}
+if(auto&&moviesOn()&&(p.type==='movie'||p.shape==='episode')&&rows.length){
+  r.playlist.rows=rows
+  require('./merge-tail')(r.playlist)
+  return true
+ }
 const read=require("./segment-cache");const first=read(port,null,rows[0]);if(rows.length>1){const last=read(port,null,rows.at(-1));read(port,null,rows[1]).catch(()=>{});await Promise.all([first,last])}else await first;r.playlist.rows=rows;return true}catch{return false}}
  if(!t.includes("#EXTINF")||/#EXT-X-(KEY|MAP|BYTERANGE)/.test(t))return false;
  if(auto&&moviesOn()&&/Infuse/i.test(req.headers?.['user-agent']||'')){
@@ -4111,44 +4190,61 @@ const raceStart=Date.now()
     const ranked=live||req.audit?health.order(itemId,available,!!req.audit):{hot:available,cold:[]}
     const candidates=ranked.hot.slice(0,12)
     if(live)console.log("V8 pick",itemId,saved?"saved":"fresh",candidates.length,"cool",ranked.cold.length)
-    let winner=false
+    let winner=false;const hardFailures=new Set()
+    // Avoid launching another batch while an explicit play is already timing out.
+    const spent=()=>live&&Date.now()-raceStart>17500
     const attempt=async m=>{
       const started=Date.now()
       const alt=parseMbpSourceId(m.Id);
       if(!alt)throw Error();
       try{const next=await agg.play({domain:p.domain,ref:alt.ref,clientHost});
-      if(!next.ok) throw Error();
-      const result=await finish(next,alt.playVia);if(winner&&live)throw Error('cancelled')
-      if(!result.playlist&&!result.relay&&!result.stream)throw Error('manifest');
+      if(!next.ok)throw Error(['ECONNRESET','UND_ERR_CONNECT_TIMEOUT','TIMEOUT','UPSTREAM_HTTP','EAI_AGAIN','ETIMEDOUT'].includes(next?.error?.code)?'network':'lookup');
+      if(winner)throw Error('cancelled')
+      const lookedUp=Date.now()
+      const result=await finish(next,alt.playVia);if(winner)throw Error('cancelled')
+      if(result.failure||!result.playlist&&!result.relay&&!result.stream)throw Error(result.failure||'manifest');
       if(await usable(result)){
  if(moviesOn()&&result.playlist&&(p.type==='movie'||p.shape==='episode')){
  const pl=result.playlist,urls=pl.text.split(/\r?\n/).filter(l=>l.trim()&&!l.startsWith('#'));
- const indices=[...new Set(p.type==='movie'&&!live?[0,1,2,3,9,10,urls.length-1]:[0,1,2,urls.length-1])].filter(j=>j>=0&&j<urls.length);
- const read=j=>require('./segment-cache')(instance.current().port,new URL(urls[j]),pl.rows?.[j]);
- const held=pl.pinned=new Map();
+ if(expected&&clockPolicy.mismatch(p.type,expected,clockPolicy.seconds(pl.text)))throw Error('runtime')
+ const indices=[...new Set(req.audit?[0,Math.floor(urls.length/2),urls.length-1]:[0,1,2,urls.length-1])].filter(j=>j>=0&&j<urls.length);
+ const port=req.verifiedInfusePort||req.socket?.localPort
+ const paired=live&&m===candidates[0]&&pl.rows&&urls.length>=5&&!pl.text.includes('#EXT-X-DISCONTINUITY')&&[18086,18088].includes(port)
+ const read=j=>require('./segment-cache')(instance.current().port,new URL(urls[j]),pl.rows?.[j],!!paired&&indices.includes(j),live&&req.isRequestedPlayback||null);
  try{
- for(const j of indices){const q=read(j);held.set(j,q);q.catch(()=>{})}
- // Only for the first ranked candidate, overlap one small next read with
- // the end probe. Hand the promise to the same playlist if it wins.
+ const loaded=Date.now()
+ const startedReads=require('./audio-policy').pick(pl,indices,read,req.audit?22000:13200,()=>!winner)
  if(live&&m===candidates[0]&&urls.length>4){
-  held.get(0).then(b=>{
-   if(b.length>1600000||winner||pl.warm||pl.layoutPending)return
+  if(port===18086||port===18088){
+    require('./speed-view').overlap(pl,()=>!winner)
+  }
+  pl.pinned.get(0)?.then(b=>{
+   if(b.length>1600000||winner||pl.warm||pl.layoutPending||pl.alternateAudio||req.mayReadAhead?.()===false)return
+   const original=pl.rows
    const q=read(3);pl.early=q
-   q.then(buf=>{if(!pl.layoutPending)(pl.completed ||= new Map()).set(3,buf)}).catch(()=>{delete pl.early})
+   q.then(buf=>{if(!pl.layoutPending&&original===pl.rows)(pl.completed ||= new Map()).set(3,buf)}).catch(()=>{if(pl.early===q)delete pl.early})
   }).catch(()=>{})
  }
- const checked=await Promise.race([Promise.all(held.values()),new Promise((_,bad)=>setTimeout(()=>bad(Error('slow')),12000).unref())]);
+ const checked=await startedReads
+ if(live&&!winner)console.log('V20 phase',itemId,'lead',started-raceStart,'play',lookedUp-started,'manifest',loaded-lookedUp,'read',Date.now()-loaded,'ts',pl.rows?1:0)
+ if(pl.alternateAudio&&live)console.log('V17 alternate audio',itemId)
  const ds=Array.from(pl.text.matchAll(/#EXTINF:([0-9.]+)/g),x=>Number(x[1]))
  if(ds.length!==urls.length||ds.some(x=>!Number.isFinite(x)||x<=0))throw Error('manifest')
- const short=ds.reduce((a,b)=>a+b,0)/ds.length<5
+ if(!pl.rows && pl.text.includes('#EXT-X-DISCONTINUITY')){
+   pl.align=require('./timeline-v13').alignment(pl.text,checked[0])
+ }
  for(const [i,j] of indices.entries()){
- if(!live&&j!==0&&j!==urls.length-1&&checked[i].length>188*(short?Math.max(12288,Math.ceil(ds[j]*6250)):49152))throw Error('oversize')
+ // All pre-read segments use exact lengths in startupMap. A measured
+ // segment is never too big for its own slot. Reserve room for later peaks.
+ if(checked[i].length>12582912)throw Error('large')
+ if(j>0&&j<urls.length-1)pl.peakRate=Math.max(pl.peakRate||0,checked[i].length/Math.max(1,ds[j]))
  }
  }catch(e){
  if(['oversize','manifest','format','large'].includes(e?.message)){
  if(rejected.size>=400)rejected.clear();rejected.set(itemId+movieIndex.key(m.Id),Date.now()+300000)
  }
- throw Error(['oversize','manifest','format','large'].includes(e?.message)?e.message:'segment')
+ if(['no alternate audio','sample rate not set'].includes(e?.message))throw Error('audio')
+ throw Error(['oversize','manifest','format','large','capacity'].includes(e?.message)?e.message:'segment')
  }
  }
  result.best=movieIndex.key(m.Id)
@@ -4156,17 +4252,19 @@ const raceStart=Date.now()
  if(live||req.audit)health.sample(itemId,result.best,result.routeMs,'',m._site)
  result.log="备用线路 "+result.log;return result
  }
- throw Error('unreadable')
+ throw Error(result.failure||'unreadable')
   }catch(e){
  if((live||req.audit)&&e?.message!=='cancelled'){
- const why=['segment','manifest','unreadable','oversize','format','large'].includes(e?.message)?e.message:'lookup'
- health.sample(itemId,movieIndex.key(m.Id),0,why,m._site)
+ const why=['segment','manifest','unreadable','oversize','format','large','http404','http403','network','not-playlist','timeout','capacity','audio','runtime'].includes(e?.message)?e.message:'lookup'
+ if(req.audit)(req.failures ||= []).push(why)
+ if(['http404','http403','not-playlist','runtime','audio'].includes(why))hardFailures.add(m.Id)
+ if(why!=='capacity')health.sample(itemId,movieIndex.key(m.Id),0,why,m._site)
  }
  throw e}
  }
  const win=out=>{
  winner=true
- if(live&&out.playlist)health.remember(itemId,available,out.best)
+ if(live&&out.playlist)health.remember(itemId,available,out.best,!fromHint)
  if(p.type==='movie'&&moviesOn()&&!req.audit)try{movieIndex.remember(itemId,available,out.best)}catch{}
  if(live&&out.playlist)console.log('V9 pinned',itemId,!!out.playlist.rows,out.playlist.pinned?.size)
  if(live)console.log("Infuse ready" ,itemId,"ms",Date.now()-raceStart,"of",candidates.length)
@@ -4174,17 +4272,30 @@ const raceStart=Date.now()
  }
  if(live&&candidates.length){
  // Overlap slow manifest lookups, with at most four contenders per request.
- let pos=0,done=false
+ let pos=0,done=false,running=0
  async function lane(delay){
  if(delay)await new Promise(resolve=>setTimeout(resolve,delay))
- while(!done&&pos<candidates.length){
+ while(!done&&!spent()&&pos<candidates.length){
+ // Briefly stagger nonessential lookups behind an explicit start. Do not
+ // change the eligibility of any source, nor count queue pressure as a failure.
+ if(req.mayReadAhead?.()===false){
+   for(let k=0;k<10&&!done&&!req.mayReadAhead();k++)await new Promise(r=>setTimeout(r,90))
+   if(done||pos>=candidates.length||spent())break
+ }
  const m=candidates[pos++]
  try{
- const out=await attempt(m)
+ running++
+ let out
+ try{out=await attempt(m)}finally{running--}
+ if(!done&&running&&out.playlist?.text?.includes('#EXT-X-DISCONTINUITY')){
+   // Prefer an almost-ready continuous alternative over an unindexed TS.
+   // A sole surviving route is never delayed or discarded.
+   await new Promise(r=>setTimeout(r,180))
+ }
  done=true
  return out
  }catch(e){
- if(!done)console.log("Infuse route miss",itemId,['segment','manifest','unreadable'].includes(e?.message)?e.message:'lookup',Date.now()-raceStart)
+ if(!done)console.log("Infuse route miss",itemId,['segment','manifest','unreadable','http403','http404','timeout','network','capacity','format','large','not-playlist','audio','runtime'].includes(e?.message)?e.message:'lookup',Date.now()-raceStart)
  }
  }
  throw Error("exhausted")
@@ -4192,15 +4303,18 @@ const raceStart=Date.now()
  try{return win(await Promise.any([0,70,340,900].slice(0,candidates.length).map(lane)))}catch{}
  // Retry a transient failure once using a fresh manifest, never an invalid format.
  if(!saved&&(!req.freshMovie||ranked.cold.length)&&Date.now()-raceStart<15000){
- const retry=[...ranked.cold,...candidates].filter(x=>!blocked(x)).slice(0,2)
+ const retry=[...ranked.cold,...candidates].filter(x=>!blocked(x)&&!hardFailures.has(x.Id)).slice(0,2)
  if(retry.length)try{return win(await Promise.any(retry.map(attempt)))}catch{}
  }
  }else{
- const width=req.audit?2:p.type==='movie'?2:4
- for(let n=0;n<candidates.length;n+=width)try{return win(await Promise.any(candidates.slice(n,n+width).map(attempt)))}catch{}
+ const width=req.audit?1:p.type==='movie'?2:4
+ for(let n=0;n<candidates.length;n+=width)try{if(req.audit&&n&&Date.now()-raceStart>62000)break;return win(await Promise.any(candidates.slice(n,n+width).map(attempt)))}catch{}
  }
   }catch {}
-  if(saved){req.freshMovie=true;return resolveStream(itemId,itemId,req)}
+  if(saved){
+    if(fromHint)try{require('./fast-route').forget(health.open(),itemId)}catch{}
+    req.freshMovie=true;return resolveStream(itemId,itemId,req)
+  }
  if(moviesOn()&&p.shape==='episode'&&!req?.audit)try{series.run("update episodes set due=0,priority=99 where id=? and checked<?",itemId,Date.now()-600000)}catch{}
  if(moviesOn()&&p.type==='movie'&&!req?.audit)try{movieIndex.open().prepare("update checks set priority=98,due=0 where id=? and checked<?").run(itemId,Date.now()-600000)}catch{}
  return /Infuse/i.test(req?.headers?.['user-agent']||'') ? {status:502,body:{error:'当前未找到可用视频线路'},log:'全部线路校验失败'} : first;
@@ -4273,16 +4387,17 @@ async function finishStream({ p, pr, playVia, origin, over }) {
    * "要头的地址"丢给带不了头的客户端 —— 必然播不了的死路，不如如实报错（同 agg 层口径）。 */
   const got = await streamKernel.fetchPlaylist(url, headers);
   if (got.error) {
+    const failure=/HTTP 404/.test(got.error)?'http404':/HTTP 403/.test(got.error)?'http403':/超时/.test(got.error)?'timeout':/不是清单|超过/.test(got.error)?'not-playlist':'network'
     if (mode === 'playlist') {
       return {
         status: 200,
-        log: `${label} parse=${play.parse} → 302（清单中继失败：${got.error}）` + headerNote302,
+        failure,log: `${label} parse=${play.parse} → 302（清单中继失败：${got.error}）` + headerNote302,
         stream: { url, headers, parse: play.parse },
       };
     }
     return {
       status: 502,
-      body: { error: `中继取清单失败：${got.error}` },
+      failure,body: { error: `中继取清单失败：${got.error}` },
       log: `${label} 中继取清单失败：${got.error}`,
     };
   }
@@ -4534,6 +4649,20 @@ function tagAndRemember(itemId, type, index, url) {
  * 值就是写进去时那个完整 URL，原样返回。
  */
 function imageUrlFromIndex(itemId, type, index) {
+ const tvID=String(itemId||'').match(/^((?:tmdb|hongguo)_\d+_tv)(?:_s\d+(?:_e\d+)?)?$/)
+ // In the direct view keep actual episode artwork if it was indexed
+ // by the metadata provider. Library pages use the series' own artwork.
+ if(tvID&&moviesOn()&&!Number(index)&&/^(Primary|Backdrop)$/i.test(type)){
+   if(!verified()&&itemId!==tvID[1]){
+     try{const existing=cache.getImage(itemId+'|'+String(type).toLowerCase()+'|0');if(existing)return existing}catch{}
+   }
+   try{
+     const r=series.one("select meta from shows where id=?",tvID[1])
+     const art=JSON.parse(r?.meta||'{}')
+     const u=/^primary$/i.test(type)?art.poster:art.backdrop
+     if(u&&['relay','absolute'].includes(imageKindOf(u)))return u
+   }catch{}
+ }
  if(/^tmdb_\d+_movie$/.test(itemId)&&moviesOn()&&!Number(index)&&/^(Primary|Backdrop)$/i.test(type)){
  const row=movieIndex.open().prepare("select meta from movies where id=?").get(itemId);
  if(row?.meta){const it=JSON.parse(row.meta),link=/^primary$/i.test(type)?it.poster:it.backdrop;if(link)return link}
@@ -4638,6 +4767,7 @@ module.exports = {
   getSeasons:async id=>verified()?seriesPage(new URLSearchParams({ParentId:id,IncludeItemTypes:'Season',Limit:'2000'})):getSeasons(id),
   getEpisodes:async (id,se)=>verified()?seriesPage(new URLSearchParams({ParentId:se||id,IncludeItemTypes:'Episode',Limit:'2000'})):getEpisodes(id,se),
   verifiedEntry,
+  verifiedSeason:(id,sn)=>seriesPage(new URLSearchParams({ParentId:id+'_s'+sn,IncludeItemTypes:'Episode',Limit:'2000'})).body.Items,
   getItem,
   getSimilar,
   getPlaybackInfo,

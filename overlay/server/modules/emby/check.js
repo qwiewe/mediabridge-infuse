@@ -1,4 +1,4 @@
-// Adapted for Infuse, 2026-12-27. SPDX-License-Identifier: AGPL-3.0-only
+// Adapted for Infuse, 2026-12-29. SPDX-License-Identifier: AGPL-3.0-only
 const fs=require("fs"),dir=require('./local-data')('vod-audit/'),db=new(require("node:sqlite").DatabaseSync)(dir+"results.sqlite");
 db.exec(`pragma journal_mode=WAL;create table if not exists pages(v text primary key,name text,pos integer default 0,total integer,state text default 'run',tries integer default 0);
 create table if not exists jobs(id text primary key,title text,type text,cat text,result text,tries integer default 0);
@@ -16,12 +16,24 @@ let step="init",time=Date.now();function show(...a){log(step,...a,Date.now()-tim
 await p.autostart();await e.warmHome();await e.ensureMetaProviders();
 await i.runWith(i.list().find(x=>x.port===18086),async()=>{
 const vs=s.getViews().body.Items.filter(x=>x.Id!==require("./home").viewId("tmdb","movies_index")),seen=new Set(),req={audit:true,headers:{host:"127.0.0.1:18086","user-agent":"Infuse-Direct"},url:"/videos/stream"};
-const write=x=>{if(x.id.includes('_tv_s')){
+const write=x=>{
+ if(x.status==='资源繁忙待复检'){
+  const ep=x.id.includes('_tv_s')
+  ;(ep?sc.db():md).prepare('update '+(ep?'episodes':'checks')+' set lease=0,due=? where id=?').run(Date.now()+180000,x.id)
+  return
+ }
+ if(x.id.includes('_tv_s')){
  sc.record(x.id,x.status,x.duration)
+ if(x.status==='时长不符待复核')sc.run("update episodes set ok=0,due=min(due,?) where id=? and reason='时长不符待复核'",Date.now()+3600000,x.id)
+ if(['查询暂时失败','上游连接失败','分片读取失败'].includes(x.status))sc.run("update episodes set due=min(due,?) where id=? and reason is not '分集方式变更'",Date.now()+1800000,x.id)
  const sid=x.id.split('_tv_s')[0]+'_tv'
  run("update jobs set result=? where id=? and (result is null or (json_extract(result,'$.status')!='三段通过' and ?='三段通过'))",JSON.stringify({...x,id:sid,episodeId:x.id}),sid,x.status)
  return
- }run("update jobs set result=? where id=?",JSON.stringify(x),x.id);if(/^tmdb_\d+_movie$/.test(x.id))mi.record(x)},pool=async(a,c,fn)=>{let k=0;await Promise.all(Array.from({length:c},async()=>{while(k<a.length)await fn(a[k++])}))};
+ }run("update jobs set result=? where id=?",JSON.stringify(x),x.id);if(/^tmdb_\d+_movie$/.test(x.id)){
+  mi.record(x)
+  if(x.status==='时长不符待复核')md.prepare("update checks set ok=0,best=null,due=min(due,?) where id=? and reason='时长不符待复核'").run(Date.now()+3600000,x.id)
+  if(['查询暂时失败','上游连接失败','分片读取失败'].includes(x.status))md.prepare("update checks set due=min(due,?) where id=?").run(Date.now()+1800000,x.id)
+ }},pool=async(a,c,fn)=>{let k=0;await Promise.all(Array.from({length:c},async()=>{while(k<a.length)await fn(a[k++])}))};
 async function probe(x,v,skip=[]){let ms;
 const rec={view:v.Name,title:x.Name,id:x.Id},start=Date.now();
 ctx.enterWith(rec);try{let id=x.Id;
@@ -37,9 +49,16 @@ try{let r=await s.resolveStream(y.Id,y.Id,req);rec.coverage.push([y.Name,r.statu
 }
 }
 }let ep=eps.find(y=>y.bundleOnly)||eps[0];if(!ep){rec.status="无分集";return}id=ep.Id;rec.episode=ep.Name}
-let a=await s.getItem(id);ms=a.body.MediaSources||[];rec.sources=ms.length;rec.lookupMs=Date.now()-start;if(!ms.length)rec.reason=a.log?.split("http")[0].slice(0,200);
-if(!ms.length){rec.status="无线路";return}
-let r=await s.resolveStream(id,id,{...req,auditItem:a,skip});rec.best=r.best;rec.http=r.status;rec.playlistMs=Date.now()-start;
+let a=await s.getItem(id);ms=a.body?.MediaSources||[];rec.sources=ms.length;rec.lookupMs=Date.now()-start;if(!ms.length)rec.reason=a.log?.split("http")[0].slice(0,200);
+if(a.body?.RunTimeTicks>0&&id.startsWith('tmdb_'))rec.expectedSeconds=Math.round(a.body.RunTimeTicks/1e7)
+if(!ms.length&&a.status===503&&id.startsWith('hongguo_')&&x.Type==='Episode'){
+   sc.run("update shows set priority=max(priority,92),due=min(due,?) where id=? and lease<=? and reason is not '分集变化待复核'",Date.now()+60000,id.split('_s')[0],Date.now())
+ }
+ if(!ms.length){
+  rec.status=a.status>=500||rec.search?.some(x=>x.sites?.length&&x.sites.every(y=>y[2]))?'查询暂时失败':'无线路'
+  return
+ }
+const failures=[];let r=await s.resolveStream(id,id,{...req,auditItem:a,skip,failures});if(failures.length)rec.failures=failures;rec.best=r.best;rec.http=r.status;rec.playlistMs=Date.now()-start;
 if(r.relay?.url?.startsWith("https://hongguoduanju.com/video/public/")){
  rec.mode="公开集";rec.status="公开集分段异常";rec.scope="官网公开集";const size=ms[0].Size;
  for(const from of [0,Math.floor(size/2),size-512]){
@@ -47,17 +66,36 @@ if(r.relay?.url?.startsWith("https://hongguoduanju.com/video/public/")){
  if(res.status!==206||res.headers.get("content-range")!=="bytes "+from+"-"+(from+511)+"/"+size){await res.body?.cancel();return}
  const b=Buffer.from(await res.arrayBuffer());if(b.length!==512||(!from&&b.toString("ascii",4,8)!=="ftyp"))return}
  rec.status="公开集三处读取通过";return}
+if(!r.playlist&&failures.includes('capacity')){rec.status='资源繁忙待复检';return}
+if(!r.playlist&&failures.length&&failures.every(x=>x==='http404'||x==='http403')){rec.status=failures.every(x=>x==='http404')?'上游地址失效':'上游拒绝或失效';return}
+if(!r.playlist&&failures.length){
+ if(failures.includes('runtime')){rec.status='时长不符待复核';return}
+ if(failures.includes('audio')){rec.status='音轨不可读';return}
+ if(failures.includes('segment')){rec.status='分片读取失败';return}
+ if(failures.includes('lookup')){rec.status='查询暂时失败';return}
+ if(failures.includes('unreadable')){rec.status='清单或直链不可读';return}
+ if(failures.includes('network')||failures.includes('timeout')){rec.status='上游连接失败';return}
+ if(failures.includes('format')||failures.includes('not-playlist')){rec.status='格式不支持';return}
+}
 if(!r.playlist){rec.status=r.status===200?"直链待复核":r.status===400?"编号无效":"无可用流";return}
 const t=r.playlist.text,parts=t.split(/\r?\n/).filter(x=>x.trim()&&!x.startsWith("#")),ds=Array.from(t.matchAll(/#EXTINF:([\d.]+)/g),m=>+m[1]);rec.duration=Math.round(ds.reduce((a,b)=>a+b,0));rec.cuts=(t.match(/#EXT-X-DISCONTINUITY\b/g)||[]).length;
 const stamps=[];for(let j of new Set([0,Math.floor(parts.length/2),parts.length-1])){
 rec.status="分段失败";rec.index=j;const u=new URL(parts[j]);if(!u.pathname.startsWith("/api/emby/hls/"))return;
-const b=await (r.playlist.pinned?.get(j)||require("./segment-cache")(18086,u,r.playlist.rows?.[j]));
-const z=require("child_process").spawnSync("ffprobe",["-v","error","-select_streams","v:0","-show_entries","stream=codec_name,start_time,width,height","-of","json","pipe:0"],{input:b,timeout:6000});
+let b=await (r.playlist.pinned?.get(j)||require("./segment-cache")(18086,u,r.playlist.rows?.[j]));
+if(r.playlist.align)b=r.playlist.align(j,b)
+const z=require("child_process").spawnSync("ffprobe",["-v","error","-threads","1","-select_streams","v:0","-show_entries","stream=codec_name,start_time,width,height","-of","json","pipe:0"],{input:b,timeout:6000});
+if(z.error?.code==='EAGAIN'){rec.status='资源繁忙待复检';return}
+if(r.playlist.alternateAudio){
+ const check=require("child_process").spawnSync("ffmpeg",["-nostdin","-v","error","-xerror","-threads","1","-i","pipe:0","-map","0:v:0","-map","0:a:0","-t","0.5","-threads","1","-f","null","-"],{input:b,timeout:8000,maxBuffer:65536})
+ if(check.error?.code==='EAGAIN'){rec.status='资源繁忙待复检';return}
+ if(check.status!==0){rec.status='音轨不可读';return}
+ rec.audio='verified alternate'
+ }
 const video=JSON.parse(z.stdout).streams?.[0];if(!video?.codec_name){rec.status="无视频";return}stamps.push(Number(video.start_time));rec.codec=video.codec_name;rec.resolution=[video.width,video.height]}
 rec.pts=stamps;
 rec.status=stamps.some(x=>!Number.isFinite(x))?"时轴未知":Math.abs(stamps.at(-1)-stamps[0]+ds.at(-1)-rec.duration)>Math.max(10,rec.duration*.03)?"时间轴异常":"三段通过"
 }catch(e){rec.error=e.code||e.name;rec.status=rec.status||e.name}finally{if(rec.coverage?.some(z=>!z[2])&&rec.status==="三段通过")rec.status="中段或末段线路异常";rec.ms=Date.now()-start;
- if((x.Type==='Movie'||x.Type==='Episode')&&rec.best&&ms?.length){
+ if(rec.status!=='资源繁忙待复检'&&(x.Type==='Movie'||x.Type==='Episode')&&rec.best&&ms?.length){
  if(rec.status!=='三段通过')health.sample(x.Id,rec.best,0,rec.status||'audit')
  if(rec.status==='三段通过'){health.remember(x.Id,ms,rec.best);if(x.Type==='Movie')try{mi.remember(x.Id,ms,rec.best)}catch{}}
  else if(!skip.length&&ms.length>1&&rec.ms<60000){
@@ -69,7 +107,10 @@ const add=(id,title,type,cat)=>run("insert or ignore into jobs(id,title,type,cat
 for(const v of vs)run("insert or ignore into pages(v,name) values(?,?)",v.Id,v.Name);
 let finished=false;
 const health=require('./route-health')
-async function guard(){while(health.playing())await sleep(1400)
+function loadHigh(){
+ try{return Number(fs.readFileSync('/sys/fs/cgroup/pids.current'))>143||Number(fs.readFileSync('/sys/fs/cgroup/memory.current'))>1540000000}catch{return false}
+}
+async function guard(){while(health.playing()||loadHigh())await sleep(1400)
  while(fs.existsSync(dir+"pause")||fs.statfsSync(dir).bavail*fs.statfsSync(dir).bsize<5e9)await sleep(30000)}
 async function catalog(){
 while(true){
@@ -126,7 +167,7 @@ async function work(fast=false){
  const pick=cond=>md.prepare("select c.id,m.title from checks c join movies m using(id) where "+cond+" and c.due<=? and c.lease<=? order by priority desc,due,c.rowid limit 1").get(now,now);
  const preferred=fast?pick('priority>=10'): (++round%4===1?pick('checked>0 and priority<10'):round%4===3?pick('checked=0 and priority<10'):null);
  let x=preferred;
- if(!fast&&!x)x=db.prepare("select * from jobs where type='Movie' and result is null order by rowid limit 1").get()||pick("priority<10");
+ if(!fast&&!x)x=pick("priority<10 and checked=0")||db.prepare("select * from jobs where type='Movie' and result is null order by rowid limit 1").get()||pick("priority<10");
  if(!x){await sleep(fast?850:4000);continue}
  if(!x.type){x.type="Movie";x.cat=fast?"搜索优先":"电影巡检";add(x.id,x.title,x.type,x.cat)}
  if(x.type==='Movie'){
@@ -175,14 +216,16 @@ async function episodeLoop(){
  const middle="e.priority=1 and e.checked=0 and e.en>1 and e.en<>99999"
  const follow=()=>{
  if(process.env.MB_FOLLOW!=='1')return
- const watched=i.dbOf().prepare("select series_id from playback where account_id=1 and hidden=0 and series_id is not null group by series_id order by max(updated_at) desc limit 16").all()
- for(const {series_id} of watched){
- const next=sc.one("select e.id,e.sid,e.title,s.kind,s.title name from episodes e join shows s on s.id=e.sid where e.sid=? and e.due<=? and e.lease<=? and e.checked=0 and e.reason is not '分集方式变更' order by e.sn,e.en limit 1",series_id,now,now)
+ const watched=i.dbOf().prepare("select series_id,season,episode from playback where account_id=1 and hidden=0 and series_id is not null group by series_id order by max(updated_at) desc limit 16").all()
+ for(const {series_id,season,episode} of watched){
+ const next=sc.one("select e.id,e.sid,e.title,s.kind,s.title name from episodes e join shows s on s.id=e.sid where e.sid=? and e.due<=? and e.lease<=? and e.checked=0 and e.reason is not '分集方式变更' order by case when e.sn=? and e.en>? then 0 when e.sn=? then 1 else 2 end,e.sn,e.en limit 1",series_id,now,now,season,episode,season)
  if(next)return next
  }
  }
  let x
- if(n%5===0)x=pick("e.checked>0")
+ if(n%4===0)x=pick("e.priority>=80")||pick("e.priority>=58")
+ else if(n%4===2)x=pick("e.priority>=58 and "+cat)||pick("e.priority>=58")
+ else if(n%5===0)x=pick("e.checked>0 and e.priority<58")||pick("e.checked>0")
  else if(n%4===1)x=pick(cat+" and "+middle)||pick(middle)
  else if(n%4===3)x=follow()
  x=x||pick('e.priority>=75')||pick(n%2===0?cat+' and e.en>1 and e.en<>99999':cat)||pick(cat)||pick('1')
